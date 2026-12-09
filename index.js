@@ -8,13 +8,10 @@ const {
   Events,
   GatewayIntentBits,
   SlashCommandBuilder,
-  PermissionFlagsBits,
   MessageFlags,
-  ButtonStyle,
   ContainerBuilder,
   SeparatorSpacingSize,
   ActionRowBuilder,
-  ButtonBuilder,
   StringSelectMenuBuilder,
   StringSelectMenuOptionBuilder,
 } = require('discord.js');
@@ -26,6 +23,9 @@ const MAX_LINHA = 6; // jogadores de linha
 const MAX_GK = 1; // goleiros
 const VALIDADE_MS = 24 * 60 * 60 * 1000; // listas antigas somem após 24h
 const ARQUIVO = './listas.json';
+
+// Fuso usado para interpretar "21h" (Brasília = -3). Mude aqui se precisar.
+const FUSO_HORAS = -3;
 
 const POSICOES = {
   st: 'Atacante',
@@ -51,9 +51,40 @@ const DESCRICOES = {
   gk: 'Defende o gol',
 };
 
+// ---------- Horário ----------
+// Aceita: 21, 21h, 21hs, 21h30, 21:30
+// Retorna o momento (em ms) da PRÓXIMA vez que der esse horário, ou null se inválido.
+function lerHorario(texto) {
+  const m = texto
+    .trim()
+    .toLowerCase()
+    .match(/^(\d{1,2})\s*(?:(?:h|hs|hrs|:)\s*(\d{2})?)?$/);
+  if (!m) return null;
+
+  const hora = Number(m[1]);
+  const minuto = m[2] ? Number(m[2]) : 0;
+  if (hora > 23 || minuto > 59) return null;
+
+  const agora = Date.now();
+  const deslocado = new Date(agora + FUSO_HORAS * 3600000);
+  let alvo =
+    Date.UTC(
+      deslocado.getUTCFullYear(),
+      deslocado.getUTCMonth(),
+      deslocado.getUTCDate(),
+      hora,
+      minuto
+    ) -
+    FUSO_HORAS * 3600000;
+
+  if (alvo <= agora) alvo += 24 * 3600000; // já passou hoje: vale amanhã
+  return alvo;
+}
+
 // ---------- Estado (salvo em arquivo para sobreviver a reinícios) ----------
-// messageId -> { donoId, horario, status, criadaEm, jogadores: Map(userId -> pos) }
+// messageId -> { donoId, canalId, expiraEm, status, criadaEm, jogadores: Map(userId -> pos) }
 const listas = new Map();
+const timers = new Map(); // messageId -> timeout
 
 function carregar() {
   try {
@@ -70,7 +101,11 @@ function carregar() {
 function limpar() {
   const limite = Date.now() - VALIDADE_MS;
   for (const [id, l] of listas) {
-    if (l.criadaEm < limite) listas.delete(id);
+    if (l.criadaEm < limite) {
+      clearTimeout(timers.get(id));
+      timers.delete(id);
+      listas.delete(id);
+    }
   }
 }
 
@@ -108,14 +143,17 @@ function sep() {
 }
 
 function montarMensagem(lista) {
-  const { jogadores, horario, status } = lista;
+  const { jogadores, expiraEm, status } = lista;
   const fechada = status === 'fechada';
   const completa = estaCompleta(jogadores);
 
-  const titulo = fechada
-    ? '## Lista fechada'
-    : '## LF TO 6 + 1 GK @everyone';
-  const cabecalho = horario ? `${titulo}\n-# Horário: ${horario}` : titulo;
+  let cabecalho = fechada ? '## Lista fechada' : '## LF TO 6 + 1 GK @everyone';
+  if (expiraEm) {
+    const ts = Math.floor(expiraEm / 1000);
+    cabecalho += fechada
+      ? `\n-# Fechou às <t:${ts}:t>`
+      : `\n-# Fecha às <t:${ts}:t> • <t:${ts}:R>`;
+  }
 
   const linhas =
     [...jogadores].map(([id, pos]) => `<@${id}> (${pos})`).join('\n') ||
@@ -148,15 +186,9 @@ function montarMensagem(lista) {
           .setValue('sair')
       );
 
-    const fechar = new ButtonBuilder()
-      .setCustomId('amistoso_fechar')
-      .setLabel('Fechar lista')
-      .setStyle(ButtonStyle.Danger);
-
     container
       .addSeparatorComponents(sep())
-      .addActionRowComponents(new ActionRowBuilder().addComponents(menu))
-      .addActionRowComponents(new ActionRowBuilder().addComponents(fechar));
+      .addActionRowComponents(new ActionRowBuilder().addComponents(menu));
   }
 
   container
@@ -178,6 +210,38 @@ function aviso(interaction, texto) {
   return interaction.reply({ content: texto, flags: MessageFlags.Ephemeral });
 }
 
+// ---------- Fechamento automático ----------
+async function fecharLista(messageId) {
+  const lista = listas.get(messageId);
+  if (!lista || lista.status === 'fechada') return;
+
+  lista.status = 'fechada';
+  salvar();
+
+  try {
+    const canal = await client.channels.fetch(lista.canalId);
+    await canal.messages.edit(messageId, opcoesDeEdicao(lista));
+  } catch (err) {
+    console.error('Não consegui fechar a lista:', err.message);
+  }
+}
+
+function agendar(messageId) {
+  const lista = listas.get(messageId);
+  if (!lista || !lista.expiraEm || lista.status === 'fechada') return;
+
+  clearTimeout(timers.get(messageId));
+  const espera = Math.max(lista.expiraEm - Date.now(), 0);
+
+  timers.set(
+    messageId,
+    setTimeout(() => {
+      timers.delete(messageId);
+      fecharLista(messageId);
+    }, espera)
+  );
+}
+
 // ---------- Bot ----------
 const client = new Client({ intents: [GatewayIntentBits.Guilds] });
 
@@ -185,14 +249,17 @@ client.once(Events.ClientReady, async () => {
   console.log(`Online como ${client.user.tag}`);
   carregar();
 
+  // Retoma o fechamento automático das listas que ficaram abertas
+  for (const id of listas.keys()) agendar(id);
+
   const comando = new SlashCommandBuilder()
     .setName('amistoso')
     .setDescription('Abre uma lista para marcar um amistoso')
     .addStringOption((o) =>
       o
         .setName('horario')
-        .setDescription('Horário do amistoso (ex: 21h)')
-        .setMaxLength(50)
+        .setDescription('Hora em que a lista fecha sozinha (ex: 21h ou 21h30)')
+        .setMaxLength(10)
     )
     .addStringOption((o) =>
       o
@@ -218,9 +285,23 @@ client.on(Events.InteractionCreate, async (interaction) => {
   try {
     // /amistoso
     if (interaction.isChatInputCommand() && interaction.commandName === 'amistoso') {
+      const horarioTexto = interaction.options.getString('horario');
+      let expiraEm = null;
+
+      if (horarioTexto) {
+        expiraEm = lerHorario(horarioTexto);
+        if (!expiraEm) {
+          return aviso(
+            interaction,
+            'Não entendi o horário. Use algo como 21h, 21h30 ou 21:30.'
+          );
+        }
+      }
+
       const lista = {
         donoId: interaction.user.id,
-        horario: interaction.options.getString('horario'),
+        canalId: interaction.channelId,
+        expiraEm,
         status: 'aberta',
         criadaEm: Date.now(),
         jogadores: new Map(),
@@ -238,6 +319,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
       const msg = await interaction.fetchReply();
       listas.set(msg.id, lista);
       salvar();
+      agendar(msg.id);
       return;
     }
 
@@ -247,7 +329,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
       if (!lista) {
         return aviso(interaction, 'Essa lista expirou. Use /amistoso para criar outra.');
       }
-      if (lista.status === 'fechada') {
+      if (lista.status === 'fechada' || (lista.expiraEm && Date.now() >= lista.expiraEm)) {
         return aviso(interaction, 'Essa lista já foi fechada.');
       }
 
@@ -284,27 +366,6 @@ client.on(Events.InteractionCreate, async (interaction) => {
           allowedMentions: { users: [...jogadores.keys()] },
         });
       }
-      return;
-    }
-
-    // Botão: fechar lista
-    if (interaction.isButton() && interaction.customId === 'amistoso_fechar') {
-      const lista = listas.get(interaction.message.id);
-      if (!lista) {
-        return aviso(interaction, 'Essa lista expirou. Use /amistoso para criar outra.');
-      }
-
-      const podeFechar =
-        interaction.user.id === lista.donoId ||
-        interaction.memberPermissions?.has(PermissionFlagsBits.ManageMessages);
-
-      if (!podeFechar) {
-        return aviso(interaction, 'Só quem criou a lista (ou um moderador) pode fechá-la.');
-      }
-
-      lista.status = 'fechada';
-      salvar();
-      await interaction.update(opcoesDeEdicao(lista));
     }
   } catch (err) {
     console.error('Erro na interação:', err);
