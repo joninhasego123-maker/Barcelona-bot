@@ -5,6 +5,7 @@
 const {
   Client,
   GatewayIntentBits,
+  Events,
   SlashCommandBuilder,
   MessageFlags,
   ContainerBuilder,
@@ -76,13 +77,19 @@ function montarMensagem(jogadores) {
   return container;
 }
 
-client.once('clientReady', async () => {
+client.once(Events.ClientReady, async () => {
+  console.log(`Online como ${client.user.tag}`);
+
   const comando = new SlashCommandBuilder()
     .setName('amistoso')
     .setDescription('Abre uma lista para marcar um amistoso');
 
-  await client.application.commands.set([comando.toJSON()]);
-  console.log(`Online como ${client.user.tag}`);
+  try {
+    await client.application.commands.set([comando.toJSON()]);
+    console.log('Comando /amistoso registrado.');
+  } catch (err) {
+    console.error('Erro ao registrar o comando:', err);
+  }
 });
 
 client.on('interactionCreate', async (interaction) => {
