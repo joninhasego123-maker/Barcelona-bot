@@ -35,6 +35,22 @@ const POSICOES = {
   gk: 'Goleiro',
 };
 
+const EMOJIS = {
+  st: '🎯',
+  cm: '🧠',
+  cdm: '🛡️',
+  cb: '🧱',
+  gk: '🧤',
+};
+
+const DESCRICOES = {
+  st: 'Fica na frente e faz os gols',
+  cm: 'Organiza o jogo no meio',
+  cdm: 'Protege a defesa e rouba a bola',
+  cb: 'Fecha a defesa',
+  gk: 'Defende o gol',
+};
+
 // ---------- Estado (salvo em arquivo para sobreviver a reinícios) ----------
 // messageId -> { donoId, horario, status, criadaEm, jogadores: Map(userId -> pos) }
 const listas = new Map();
@@ -95,7 +111,6 @@ function montarMensagem(lista) {
   const { jogadores, horario, status } = lista;
   const fechada = status === 'fechada';
   const completa = estaCompleta(jogadores);
-  const { gk, linha } = contar(jogadores);
 
   const titulo = fechada
     ? '## Lista fechada'
@@ -106,16 +121,12 @@ function montarMensagem(lista) {
     [...jogadores].map(([id, pos]) => `<@${id}> (${pos})`).join('\n') ||
     '*Ninguém na lista ainda*';
 
-  const vagas = completa
-    ? '-# Lista completa'
-    : `-# Vagas: ${linha}/${MAX_LINHA} linha · ${gk}/${MAX_GK} goleiro`;
-
   const container = new ContainerBuilder()
     .setAccentColor(fechada ? 0xed4245 : completa ? 0xfee75c : 0x57f287)
     .addTextDisplayComponents((t) => t.setContent(cabecalho))
     .addSeparatorComponents(sep())
     .addTextDisplayComponents((t) =>
-      t.setContent(`### Jogadores (${jogadores.size})\n${linhas}\n${vagas}`)
+      t.setContent(`### Jogadores (${jogadores.size})\n${linhas}`)
     );
 
   if (!fechada) {
@@ -126,10 +137,14 @@ function montarMensagem(lista) {
         ...Object.entries(POSICOES).map(([valor, nome]) =>
           new StringSelectMenuOptionBuilder()
             .setLabel(`${nome} (${valor})`)
+            .setDescription(DESCRICOES[valor])
+            .setEmoji(EMOJIS[valor])
             .setValue(valor)
         ),
         new StringSelectMenuOptionBuilder()
           .setLabel('Sair da lista')
+          .setDescription('Remove você da lista')
+          .setEmoji('🚪')
           .setValue('sair')
       );
 
@@ -140,14 +155,13 @@ function montarMensagem(lista) {
 
     container
       .addSeparatorComponents(sep())
-      .addTextDisplayComponents((t) => t.setContent('**Escolha sua posição**'))
       .addActionRowComponents(new ActionRowBuilder().addComponents(menu))
       .addActionRowComponents(new ActionRowBuilder().addComponents(fechar));
   }
 
   container
     .addSeparatorComponents(sep())
-    .addTextDisplayComponents((t) => t.setContent('-# Friendly bot'));
+    .addTextDisplayComponents((t) => t.setContent('-# FRIENDLY BOT • QAV1RO'));
 
   return container;
 }
@@ -293,8 +307,25 @@ client.on(Events.InteractionCreate, async (interaction) => {
       await interaction.update(opcoesDeEdicao(lista));
     }
   } catch (err) {
-    console.error(err);
+    console.error('Erro na interação:', err);
+    try {
+      const resposta = {
+        content: 'Deu erro aqui. Tente de novo.',
+        flags: MessageFlags.Ephemeral,
+      };
+      if (interaction.replied || interaction.deferred) {
+        await interaction.followUp(resposta);
+      } else {
+        await interaction.reply(resposta);
+      }
+    } catch {
+      // interação já expirou
+    }
   }
 });
+
+// Evita que o bot caia por erros soltos
+process.on('unhandledRejection', (err) => console.error('unhandledRejection:', err));
+process.on('uncaughtException', (err) => console.error('uncaughtException:', err));
 
 client.login(TOKEN);
