@@ -12,6 +12,8 @@ const {
   ContainerBuilder,
   SeparatorSpacingSize,
   ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
   StringSelectMenuBuilder,
   StringSelectMenuOptionBuilder,
 } = require('discord.js');
@@ -242,6 +244,102 @@ function agendar(messageId) {
   );
 }
 
+// ---------- Roblox ----------
+async function pegarJSON(url, opcoes = {}) {
+  const res = await fetch(url, { ...opcoes, signal: AbortSignal.timeout(8000) });
+  if (!res.ok) throw new Error(`HTTP ${res.status} (${url})`);
+  return res.json();
+}
+
+// Retorna null se o usuário não existir
+async function buscarPerfilRoblox(nome) {
+  const busca = await pegarJSON('https://users.roblox.com/v1/usernames/users', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ usernames: [nome], excludeBannedUsers: false }),
+  });
+
+  const achado = busca.data && busca.data[0];
+  if (!achado) return null;
+
+  const id = achado.id;
+  const opcional = (promessa) => promessa.catch(() => null);
+
+  const [info, amigos, seguidores, seguindo, foto] = await Promise.all([
+    pegarJSON(`https://users.roblox.com/v1/users/${id}`),
+    opcional(pegarJSON(`https://friends.roblox.com/v1/users/${id}/friends/count`)),
+    opcional(pegarJSON(`https://friends.roblox.com/v1/users/${id}/followers/count`)),
+    opcional(pegarJSON(`https://friends.roblox.com/v1/users/${id}/followings/count`)),
+    opcional(
+      pegarJSON(
+        `https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds=${id}&size=420x420&format=Png&isCircular=false`
+      )
+    ),
+  ]);
+
+  return {
+    id,
+    nome: info.name,
+    apelido: info.displayName,
+    descricao: info.description || '',
+    criadoEm: new Date(info.created).getTime(),
+    banido: Boolean(info.isBanned),
+    verificado: Boolean(info.hasVerifiedBadge),
+    amigos: amigos ? amigos.count : null,
+    seguidores: seguidores ? seguidores.count : null,
+    seguindo: seguindo ? seguindo.count : null,
+    foto: foto && foto.data && foto.data[0] ? foto.data[0].imageUrl || null : null,
+  };
+}
+
+function montarPerfil(p) {
+  const num = (n) => (n == null ? '—' : n.toLocaleString('pt-BR'));
+  const ts = Math.floor(p.criadoEm / 1000);
+  const url = `https://www.roblox.com/users/${p.id}/profile`;
+
+  const titulo =
+    `## ${p.apelido}${p.verificado ? ' ✔️' : ''}\n` +
+    `-# @${p.nome} • ID ${p.id}${p.banido ? ' • conta banida' : ''}`;
+
+  let desc = p.descricao.trim();
+  if (desc.length > 300) desc = `${desc.slice(0, 297)}...`;
+  const descricao = desc ? `> ${desc.replace(/\n+/g, '\n> ')}` : '*Sem descrição*';
+
+  const stats =
+    `**Amigos:** ${num(p.amigos)}\n` +
+    `**Seguidores:** ${num(p.seguidores)}\n` +
+    `**Seguindo:** ${num(p.seguindo)}\n` +
+    `**Conta criada:** <t:${ts}:D> (<t:${ts}:R>)`;
+
+  const container = new ContainerBuilder().setAccentColor(0x00a2ff);
+
+  if (p.foto) {
+    container.addSectionComponents((s) =>
+      s
+        .addTextDisplayComponents((t) => t.setContent(titulo))
+        .setThumbnailAccessory((th) => th.setURL(p.foto))
+    );
+  } else {
+    container.addTextDisplayComponents((t) => t.setContent(titulo));
+  }
+
+  const botao = new ButtonBuilder()
+    .setLabel('Abrir perfil')
+    .setStyle(ButtonStyle.Link)
+    .setURL(url);
+
+  container
+    .addSeparatorComponents(sep())
+    .addTextDisplayComponents((t) => t.setContent(descricao))
+    .addSeparatorComponents(sep())
+    .addTextDisplayComponents((t) => t.setContent(stats))
+    .addActionRowComponents(new ActionRowBuilder().addComponents(botao))
+    .addSeparatorComponents(sep())
+    .addTextDisplayComponents((t) => t.setContent('-# FRIENDLY BOT • QAV1RO'));
+
+  return container;
+}
+
 // ---------- Bot ----------
 const client = new Client({ intents: [GatewayIntentBits.Guilds] });
 
@@ -273,9 +371,24 @@ client.once(Events.ClientReady, async () => {
         )
     );
 
+  const comandoRoblox = new SlashCommandBuilder()
+    .setName('roblox')
+    .setDescription('Mostra o perfil de um jogador do Roblox')
+    .addStringOption((o) =>
+      o
+        .setName('usuario')
+        .setDescription('Nome de usuário do Roblox')
+        .setRequired(true)
+        .setMinLength(3)
+        .setMaxLength(21)
+    );
+
   try {
-    await client.application.commands.set([comando.toJSON()]);
-    console.log('Comando /amistoso registrado.');
+    await client.application.commands.set([
+      comando.toJSON(),
+      comandoRoblox.toJSON(),
+    ]);
+    console.log('Comandos /amistoso e /roblox registrados.');
   } catch (err) {
     console.error('Erro ao registrar o comando:', err);
   }
@@ -320,6 +433,43 @@ client.on(Events.InteractionCreate, async (interaction) => {
       listas.set(msg.id, lista);
       salvar();
       agendar(msg.id);
+      return;
+    }
+
+    // /roblox
+    if (interaction.isChatInputCommand() && interaction.commandName === 'roblox') {
+      const nome = interaction.options.getString('usuario', true).trim().replace(/^@/, '');
+
+      if (!/^[A-Za-z0-9_]{3,20}$/.test(nome)) {
+        return aviso(
+          interaction,
+          'Nome de usuário inválido. Use de 3 a 20 letras, números ou _.'
+        );
+      }
+
+      await interaction.deferReply(); // as consultas ao Roblox podem passar de 3 segundos
+
+      let perfil;
+      try {
+        perfil = await buscarPerfilRoblox(nome);
+      } catch (err) {
+        console.error('Erro ao consultar o Roblox:', err.message);
+        return interaction.editReply({
+          content: 'Não consegui falar com o Roblox agora. Tente de novo daqui a pouco.',
+        });
+      }
+
+      if (!perfil) {
+        return interaction.editReply({
+          content: `Não achei nenhum usuário chamado **${nome}**.`,
+        });
+      }
+
+      await interaction.editReply({
+        components: [montarPerfil(perfil)],
+        flags: MessageFlags.IsComponentsV2,
+        allowedMentions: { parse: [] },
+      });
       return;
     }
 
